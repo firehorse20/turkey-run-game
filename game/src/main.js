@@ -1,13 +1,14 @@
 // Boot and the one loop: input is read every frame, the world advances in fixed 1/60 s steps
 // (several in a slow frame, none in a fast one), and the renderer paints what is there. The game
-// moves between four screens: title, play, paused and game over.
-//
-// ?seed=N fixes the falling pattern. ?shot=start|play|end (with &seed=N) stages that scene
+// moves between four screens: title, play, paused and game over, and the end screen tells the
+// turkey's fate: caught or escaped.
+// ?seed=N fixes the layout. ?shot=start|play|kitchen|end (with &seed=N) stages that scene
 // instead of running the loop, paints it twice and sets window.__shotReady for a screenshot.
 import { BEST_KEY, LIVES, STEP } from './config.js';
 import { createRandom } from './random.js';
-import { createWorld, EVENT_HIT, EVENT_OVER } from './world.js';
-import { ACTION_CONFIRM, ACTION_PAUSE, createInput } from './input.js';
+import { createWorld, EVENT_CORN, EVENT_FEATHER, EVENT_HIT, EVENT_OVER, EVENT_SPOTTED, EVENT_STAGE } from './world.js';
+import { ACTION_CONFIRM, ACTION_JUMP, ACTION_PAUSE, createInput } from './input.js';
+import { createAudio } from './audio.js';
 import { createRenderer, SCREEN_OVER, SCREEN_PAUSED, SCREEN_PLAY, SCREEN_TITLE } from './render.js';
 import { stageShot } from './shots.js';
 
@@ -23,6 +24,7 @@ const canvas = document.getElementById('game');
 const status = document.getElementById('status');
 const world = createWorld(createRandom(seed));
 const renderer = createRenderer(canvas);
+const audio = createAudio();
 
 function readBest() {
   try {
@@ -44,7 +46,7 @@ function runShot(name) {
   const scene = stageShot(name, world);
   let painted = 0;
   function paint() {
-    renderer.draw(world.state, scene.screen, scene.best);
+    renderer.draw(world.state, scene.screen, Math.floor(scene.best));
     painted += 1;
     if (painted < 2) requestAnimationFrame(paint);
     else window.__shotReady = true;
@@ -68,65 +70,81 @@ function runGame() {
     world.reset();
     accumulator = 0;
     screen = SCREEN_PLAY;
-    announce(`Playing. ${LIVES} lives.`);
+    audio.unlock();
+    audio.gobble();
+    announce(`Playing. ${LIVES} lives. Escape through the farmyard, the barn and the kitchen.`);
   }
 
   function endGame() {
     screen = SCREEN_OVER;
     if (world.state.score > best) {
-      best = world.state.score;
+      best = Math.floor(world.state.score);
       saveBest(best);
     }
-    announce(`Game over. Score ${world.state.score}. Best ${best}.`);
+    if (world.state.over === 'escaped') audio.escaped();
+    else audio.caught();
+    announce(
+      world.state.over === 'escaped'
+        ? `Escaped! Score ${Math.floor(world.state.score)}. Best ${best}.`
+        : `Caught. Score ${Math.floor(world.state.score)}. Best ${best}.`,
+    );
   }
 
-  function handleActions() {
-    const actions = input.takeActions();
-    if (actions & ACTION_CONFIRM && (screen === SCREEN_TITLE || screen === SCREEN_OVER)) startGame();
-    else if (actions & ACTION_PAUSE && screen === SCREEN_PLAY) {
-      screen = SCREEN_PAUSED;
-      announce('Paused.');
-    } else if (actions & (ACTION_PAUSE | ACTION_CONFIRM) && screen === SCREEN_PAUSED) {
-      screen = SCREEN_PLAY;
-      announce('Playing.');
+  function stepGame(actions) {
+    const jump = (actions & ACTION_JUMP) !== 0;
+    const events = world.step(STEP, {
+      move: input.direction(),
+      jump,
+      sprint: input.sprinting(),
+      duck: input.ducking(),
+    }, false);
+    if (jump) audio.jump();
+    if (events & EVENT_CORN) audio.corn();
+    if (events & EVENT_FEATHER) audio.feather();
+    if (events & EVENT_SPOTTED) audio.spotted();
+    if (events & EVENT_HIT) audio.hit();
+    if (events & EVENT_STAGE) {
+      audio.stageClear();
+      announce(`${world.state.stage.name}. Keep running!`);
     }
-  }
-
-  function step() {
-    if (screen === SCREEN_TITLE) {
-      world.step(STEP, 0, true);
-      return;
-    }
-    const events = world.step(STEP, input.direction(), false);
     if (events & EVENT_OVER) endGame();
-    else if (events & EVENT_HIT) announce(world.state.lives === 1 ? 'Hit. 1 life left.' : `Hit. ${world.state.lives} lives left.`);
+    return events;
   }
 
   function frame(now) {
-    requestAnimationFrame(frame);
-    accumulator += Math.min((now - last) / 1000, MAX_FRAME);
-    last = now;
-    handleActions();
-    if (screen === SCREEN_TITLE || screen === SCREEN_PLAY) {
-      while (accumulator >= STEP && (screen === SCREEN_TITLE || screen === SCREEN_PLAY)) {
-        step();
-        accumulator -= STEP;
+    const actions = input.takeActions();
+    if (screen === SCREEN_TITLE) {
+      if (actions & ACTION_CONFIRM) startGame();
+      else {
+        // The title's backdrop: the farm idles behind the menu.
+        world.step(STEP, { move: 0, jump: false, sprint: false, duck: false }, true);
       }
-    } else {
-      accumulator = 0;
+    } else if (screen === SCREEN_PLAY) {
+      if (actions & ACTION_PAUSE) {
+        screen = SCREEN_PAUSED;
+        announce('Paused.');
+      } else {
+        const frameSeconds = Math.min(MAX_FRAME, (now - last) / 1000);
+        accumulator += frameSeconds;
+        while (accumulator >= STEP) {
+          stepGame(actions);
+          accumulator -= STEP;
+          if (screen !== SCREEN_PLAY) break;
+        }
+      }
+    } else if (screen === SCREEN_PAUSED) {
+      if (actions & ACTION_PAUSE) {
+        screen = SCREEN_PLAY;
+        announce('Playing.');
+      }
+    } else if (screen === SCREEN_OVER) {
+      if (actions & ACTION_CONFIRM) startGame();
     }
+    last = now;
     renderer.draw(world.state, screen, best);
+    requestAnimationFrame(frame);
   }
 
-  // Leaving the tab pauses a running game rather than letting knives fall unseen.
-  document.addEventListener('visibilitychange', () => {
-    if (document.hidden && screen === SCREEN_PLAY) {
-      screen = SCREEN_PAUSED;
-      announce('Paused.');
-    }
-  });
-
-  announce('Turkey Dodge. Press Space or click to start.');
   requestAnimationFrame(frame);
 }
 
