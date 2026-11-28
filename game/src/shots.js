@@ -1,79 +1,116 @@
-// The screenshot scenes behind ?shot=start|play|end. Each one plays the real rules forward from a
-// fresh world for a fixed number of steps, steered by a simple autopilot (look ahead each way the
-// turkey could move, keep clear of knives, chase the lowest corn when that is safe), so the frame
-// is what a short game really looks like and the same seed always gives the same frame.
-import { FIELD, PLAYER, STEP } from './config.js';
-import { EVENT_OVER, KIND_KNIFE } from './world.js';
+// The screenshot scenes behind ?shot=start|play|kitchen|end. Each one plays the real rules
+// forward from a fresh world for a fixed number of steps, steered by a simple autopilot
+// (run right, jump the fences, traps and ovens, sprint when the farmer closes in, duck behind
+// hay when he is near), so the frame is what a short game really looks like and the same seed
+// always gives the same frame. The end scene starts in the kitchen and runs until the turkey
+// escapes or is caught, so its end screen is a real one.
+import { FIELD, STEP } from './config.js';
+import { EVENT_OVER, EVENT_STAGE } from './world.js';
 import { SCREEN_OVER, SCREEN_PLAY, SCREEN_TITLE } from './render.js';
 
 const START_SECONDS = 5;
-const PLAY_SECONDS = 26;
-const END_LIMIT_SECONDS = 600;
-/**
- * How far ahead, in seconds, the autopilot checks each way it could move: the play scene's pilot
- * looks well ahead and keeps all its lives; the end scene's looks only a moment ahead, so it is
- * caught out once the knives speed up, as a hurried player is.
- */
-const HORIZON_PLAY = 0.7;
-const HORIZON_END = 0.25;
-const SAMPLE = 1 / 30;
-const DIRECTIONS = [0, -1, 1];
-/** Extra room, each side, it keeps between the turkey and a knife. */
-const MARGIN = 10;
+const PLAY_SECONDS = 8;
+const KITCHEN_SECONDS = 10;
+const END_LIMIT_SECONDS = 400;
+/** How far ahead, in pixels, the autopilot looks for something to jump. */
+const LOOKAHEAD = 180;
 
-/** Seconds until moving in `direction` (-1, 0, 1) runs the turkey into a knife; Infinity when it never does. */
-function timeToHit(state, direction, horizon) {
-  const player = state.player;
-  for (let t = SAMPLE; t <= horizon; t += SAMPLE) {
-    const x = Math.min(FIELD.width - player.width, Math.max(0, player.x + direction * PLAYER.speed * t));
-    for (let index = 0; index < state.items.length; index += 1) {
-      const item = state.items[index];
-      if (!item.active || item.kind !== KIND_KNIFE) continue;
-      const y = item.y + item.speed * t;
-      if (y + item.height > player.y && y < player.y + player.height && item.x < x + player.width + MARGIN && item.x + item.width > x - MARGIN) return t;
+export function autopilot(state) {
+  const p = state.player;
+  const f = state.farmer;
+  const s = state.stage;
+  let move = 1;
+  let jump = false;
+  let sprint = false;
+  let duck = false;
+  const farmerGap = p.x - f.x;
+
+  // Sprint over an oven: a walking jump cannot clear its width.
+  for (const oven of s.ovens) {
+    if (oven.x > p.x && oven.x - p.x < 320) sprint = true;
+  }
+  // Jump the fences, traps and ovens just ahead.
+  for (const fence of s.fences) {
+    if (fence.x > p.x && fence.x - p.x < LOOKAHEAD && p.onGround) jump = true;
+  }
+  for (const trap of s.traps) {
+    if (!trap.sprung && trap.x > p.x && trap.x - p.x < LOOKAHEAD && p.onGround) jump = true;
+  }
+  for (const oven of s.ovens) {
+    // Ovens are jumped late and sprinting: the jump must start close to clear the width.
+    if (oven.x > p.x && oven.x - p.x < 70 && p.onGround) jump = true;
+  }
+  // A swinging carving knife ahead: wait outside its sweep until the blade is high and
+  // far to one side, then sprint through; once inside the sweep, never stop.
+  for (const knife of s.knives) {
+    const angle = Math.sin(state.time * knife.speed + knife.phase) * knife.amp;
+    const tipX = knife.x + Math.sin(angle) * knife.arm;
+    const tipY = knife.pivotY + Math.cos(angle) * knife.arm;
+    const dist = knife.x - (p.x + p.width / 2);
+    if (dist > 120 && dist < 340) {
+      const clear = Math.abs(tipX - knife.x) > 200 && tipY < 380;
+      if (!clear && farmerGap > 350) move = 0;
+      else sprint = true;
+    } else if (dist <= 120 && dist > -120) {
+      sprint = true;
     }
   }
-  return Infinity;
-}
-
-/** Of the safe ways to move, the one toward the lowest corn (or the centre); else the one that is hit last. */
-function autopilot(state, horizon) {
-  const player = state.player;
-  let corn = null;
-  for (let index = 0; index < state.items.length; index += 1) {
-    const item = state.items[index];
-    if (item.active && item.kind !== KIND_KNIFE && (corn === null || item.y > corn.y)) corn = item;
-  }
-  const target = corn === null ? FIELD.width / 2 : corn.x + corn.width / 2;
-  const centre = player.x + player.width / 2;
-  const wanted = target > centre + 8 ? 1 : target < centre - 8 ? -1 : 0;
-  let best = wanted;
-  let bestTime = timeToHit(state, wanted, horizon);
-  for (let index = 0; index < DIRECTIONS.length && bestTime !== Infinity; index += 1) {
-    const time = timeToHit(state, DIRECTIONS[index], horizon);
-    if (time > bestTime) {
-      bestTime = time;
-      best = DIRECTIONS[index];
+  // Sprint when the farmer closes in; duck behind hay only while he is searching or
+  // patrolling — never while he is chasing and already knows where the turkey is.
+  if (farmerGap < 200 && p.stamina > 35) sprint = true;
+  if (farmerGap < 350 && p.stamina > 20) sprint = true;
+  if (f.state !== 'chase' && farmerGap < 300 && p.onGround) {
+    for (const bale of s.bales) {
+      if (bale.x > p.x - 40 && bale.x - p.x < 160) {
+        move = bale.x + bale.width / 2 > p.x + p.width / 2 ? 1 : -1;
+        if (Math.abs(bale.x + bale.width / 2 - (p.x + p.width / 2)) < 50) {
+          move = 0;
+          duck = true;
+        }
+        break;
+      }
     }
   }
-  return best;
+  // Mid-air the turkey cannot stop: never tell it to wait for a knife while it is flying.
+  if (!p.onGround) move = 1;
+  return { move, jump, sprint, duck };
+}
+
+function runFor(world, seconds, pilot) {
+  let events = 0;
+  for (let index = 0; index < seconds / STEP; index += 1) {
+    const input = pilot ? autopilot(world.state) : { move: 0, jump: false, sprint: false, duck: false };
+    events = world.step(STEP, input, false);
+    if (events & EVENT_OVER) break;
+    if (events & EVENT_STAGE) {
+      // A stage clear mid-shot is fine: keep playing in the new stage.
+    }
+  }
+  return events;
 }
 
 /**
- * Set `world` to the named scene (start, play or end; any other name is start) and return the
- * screen to draw over it and the best score to show.
+ * Set `world` to the named scene (start, play, kitchen or end; any other name is start) and
+ * return the screen to draw over it and the best score to show.
  */
 export function stageShot(name, world) {
   world.reset();
-  if (name !== 'play' && name !== 'end') {
-    for (let index = 0; index < START_SECONDS / STEP; index += 1) world.step(STEP, 0, true);
+  if (name !== 'play' && name !== 'kitchen' && name !== 'end') {
+    for (let index = 0; index < START_SECONDS / STEP; index += 1) {
+      world.step(STEP, { move: 0, jump: false, sprint: false, duck: false }, true);
+    }
     return { screen: SCREEN_TITLE, best: 0 };
   }
-  const limit = name === 'end' ? END_LIMIT_SECONDS : PLAY_SECONDS;
-  const horizon = name === 'end' ? HORIZON_END : HORIZON_PLAY;
-  for (let index = 0; index < limit / STEP; index += 1) {
-    if (world.step(STEP, autopilot(world.state, horizon), false) & EVENT_OVER) break;
+  if (name === 'play') {
+    runFor(world, PLAY_SECONDS, true);
+    return { screen: world.state.over ? SCREEN_OVER : SCREEN_PLAY, best: world.state.score };
   }
-  const over = world.state.lives === 0;
-  return { screen: over ? SCREEN_OVER : SCREEN_PLAY, best: world.state.score };
+  if (name === 'kitchen') {
+    world.jumpToStage(2);
+    runFor(world, KITCHEN_SECONDS, true);
+    return { screen: world.state.over ? SCREEN_OVER : SCREEN_PLAY, best: world.state.score };
+  }
+  world.jumpToStage(2);
+  runFor(world, END_LIMIT_SECONDS, true);
+  return { screen: world.state.over ? SCREEN_OVER : SCREEN_PLAY, best: world.state.score };
 }
